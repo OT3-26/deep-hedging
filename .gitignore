@@ -5,3 +5,16 @@ data/raw/*
 !data/raw/.gitkeep
 models/*.pt
 .ipynb_checkpoints/
+.DS_Store
+
+# LaTeX build artefacts (the compiled report is report/Deep_Hedging_Report.pdf)
+report/latex/*.aux
+report/latex/*.log
+report/latex/*.blg
+report/latex/*.bbl
+report/latex/*.out
+report/latex/*.toc
+report/latex/*.synctex.gz
+report/latex/*.fls
+report/latex/*.fdb_latexmk
+report/latex/main.pdf

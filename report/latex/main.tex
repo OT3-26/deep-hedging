@@ -1,0 +1,634 @@
+% =========================================================================
+%  Deep Hedging under Transaction Costs -- technical report
+%  Compile with XeLaTeX / LuaLaTeX (Times New Roman), e.g.
+%      tectonic main.tex          or      latexmk -xelatex main.tex
+%  pdfLaTeX also works (falls back to the newtx Times clone).
+% =========================================================================
+\documentclass[11pt,a4paper]{article}
+
+\newcommand{\reportauthor}{Emmanuel Olaye}
+\newcommand{\reportdate}{December 2026}
+
+% ---------------------------------------------------------------- fonts
+\usepackage{iftex}
+\usepackage{amsmath,amsthm,mathtools}
+\ifTUTeX
+  \usepackage{fontspec}
+  \usepackage[math-style=TeX,bold-style=TeX]{unicode-math}
+  \IfFontExistsTF{Times New Roman}
+    {\setmainfont{Times New Roman}}
+    {\setmainfont{texgyretermes}[Extension=.otf, UprightFont=*-regular, BoldFont=*-bold,
+                                 ItalicFont=*-italic, BoldItalicFont=*-bolditalic]}
+  \setmathfont{texgyretermes-math.otf}
+\else
+  \usepackage[T1]{fontenc}
+  \usepackage{newtxtext,newtxmath}
+\fi
+
+% ---------------------------------------------------------------- layout
+\usepackage[margin=2.5cm,headheight=14pt]{geometry}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs,array,tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[font=small,labelfont=bf,labelsep=period,skip=6pt]{caption}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{fancyhdr}
+\usepackage[numbers,sort&compress]{natbib}
+\definecolor{linkblue}{HTML}{1757AC}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue,
+            pdftitle={Deep Hedging under Transaction Costs},
+            pdfauthor={\reportauthor}]{hyperref}
+\usepackage[capitalise,nameinlink]{cleveref}
+\crefname{algorithm}{Algorithm}{Algorithms}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\setlist{itemsep=0.15em,topsep=0.3em}
+\renewcommand{\arraystretch}{1.12}
+\graphicspath{{figures/}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\itshape Deep Hedging under Transaction Costs}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% ---------------------------------------------------------------- macros
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Prob}{\mathbb{P}}
+\newcommand{\ES}{\mathrm{ES}}
+\newcommand{\VaR}{\mathrm{VaR}}
+\newcommand{\PL}{\mathrm{PL}}
+\newcommand{\BS}{\mathrm{BS}}
+\newcommand{\dd}{\mathrm{d}}
+\newcommand{\ind}{\mathbf{1}}
+\newcommand{\abs}[1]{\left\lvert #1 \right\rvert}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator{\clip}{clip}
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem*{remark}{Remark}
+
+% =========================================================================
+\begin{document}
+
+\thispagestyle{plain}
+\begin{center}
+  {\LARGE\bfseries Deep Hedging under Transaction Costs\par}
+  \vspace{0.5em}
+  {\large\itshape Learning risk-optimal option hedges by differentiating\\ through a market simulator\par}
+  \vspace{1.2em}
+  {\large \reportauthor\par}
+  \vspace{0.2em}
+  {\normalsize \reportdate\par}
+  \vspace{0.4em}
+  {\small Code and data: \url{https://github.com/OT3-26/deep-hedging}\par}
+\end{center}
+\vspace{0.6em}
+
+\begin{abstract}
+\noindent
+Classical option hedging rests on a formula: the Black--Scholes delta replicates a payoff exactly, but only in a frictionless market traded in continuous time. With proportional transaction costs, exact replication is impossible and no closed-form optimal hedge exists. This report studies \emph{deep hedging}, in which a neural network outputs the hedge ratios directly and is trained, without labels, to minimise a convex risk measure of the terminal profit and loss of simulated hedging programmes. The whole pipeline (simulator, policy, accounting of costs and risk measure) is differentiable, so exact pathwise gradients are obtained by backpropagation through the simulator. We validate the implementation against two analytical scaling laws that we derive, the $n^{-1/2}$ decay of discrete-hedging error and the $\sqrt{n}$ growth of trading costs, and against the Black--Scholes delta in the frictionless limit. Hedging a 30-day at-the-money call with $0.5\%$ proportional costs, the learned policy attains an expected shortfall $\ES_{95}=4.218$, against $5.616$ for the Black--Scholes delta and $4.453$ for the Whalley--Wilmott no-transaction band with risk aversion tuned for this criterion; the gap of $0.235$ is more than sixty bootstrap standard errors. We show that the network learns inertia in the form of a partial-adjustment rule rather than a hard band, and that the pathwise gradient has $30$ to $255$ times lower standard deviation than the score-function (REINFORCE) estimator used by model-free reinforcement learning. Under an unseen Heston stochastic-volatility model, the policy trained on geometric Brownian motion still beats both classical benchmarks, and retraining on the new simulator recovers $40\%$ of the degradation.
+
+\medskip
+\noindent\textbf{Keywords:} deep hedging, transaction costs, expected shortfall, Whalley--Wilmott, pathwise gradients, Heston model.
+\end{abstract}
+
+\vspace{0.3em}
+\setcounter{tocdepth}{1}
+{\small\setlength{\parskip}{0pt}\tableofcontents}
+\newpage
+
+% =========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+A dealer who sells an option collects a premium and promises a payoff at maturity. To avoid carrying the full market risk of that promise, the dealer trades the underlying asset dynamically. In the model of \citet{black1973pricing}, holding $\Delta^{\BS}=\partial C/\partial S$ shares at every instant replicates the payoff exactly, so the risk vanishes and the premium is unique. That conclusion rests on three idealisations: continuous trading, no trading costs and a known, constant volatility. Each of them fails in practice, and each failure changes the nature of the problem.
+\begin{itemize}
+  \item With \emph{discrete} rebalancing the hedge leaves a residual error whose standard deviation decays only as $n^{-1/2}$ in the number of rebalancing dates $n$ \citep{boyle1980discretely,bertsimas2000time}.
+  \item With \emph{transaction costs} rebalancing more often is no longer free. Under proportional costs perfect replication is not merely expensive but impossible: the cheapest super-replicating strategy for a call is to buy one share and hold it \citep{soner1995there}. Hedging becomes a trade-off between risk and cost, solved in the utility-based framework of \citet{hodges1989optimal} and \citet{davis1993european}, whose small-cost asymptotics give the no-transaction band of \citet{whalley1997asymptotic}.
+  \item With \emph{model uncertainty} any analytical hedge inherits the misspecification of the model it was derived in.
+\end{itemize}
+
+\emph{Deep hedging} \citep{buehler2019deep} reframes the problem as direct policy optimisation. A neural network maps the information available at each date to a hedge ratio. A market simulator generates price paths, the hedge is executed along those paths with full cost accounting, and the network parameters are trained to minimise a convex risk measure of the resulting terminal profit and loss. No target hedge is ever supplied, so the method applies whenever a simulator exists, including when no closed-form solution does.
+
+\paragraph{Contributions.} This report documents a from-scratch implementation of deep hedging and a set of controlled experiments designed to check that every component is correct before trusting its output. Specifically:
+\begin{enumerate}[label=(\roman*)]
+  \item We derive two leading-order scaling laws for the discrete Black--Scholes hedge: the replication error $\sigma S_0\sqrt{T}/\sqrt{8n}$ and the expected trading cost $cK\sqrt{n}/\pi$. Both agree with simulation to within a few percent (\cref{sec:benchmarks,sec:res-scaling}).
+  \item We verify the differentiable rollout against an independently written analytical replay (agreement to $2\times10^{-6}$) and show the signature of the most common silent bug, look-ahead bias (\cref{sec:validation}).
+  \item Under $0.5\%$ proportional costs the learned policy reduces $\ES_{95}$ by $24.9\%$ relative to the Black--Scholes delta and by $5.3\%$ relative to a Whalley--Wilmott band whose risk aversion is tuned for the same criterion (\cref{sec:res-frictions}).
+  \item We characterise the learned policy. It encodes inertia through a partial-adjustment rule $\delta_k\approx 0.26+0.53\,\delta_{k-1}$ at the money, rather than through a hard no-transaction band (\cref{sec:res-policy}).
+  \item We quantify why deep hedging differentiates through the simulator rather than using model-free reinforcement learning: the score-function gradient estimator is $30\times$ to $255\times$ noisier and its noise grows with the horizon (\cref{sec:res-gradients}).
+  \item We measure out-of-distribution robustness under Heston stochastic volatility, both zero-shot and after retraining on the new simulator (\cref{sec:res-heston}).
+\end{enumerate}
+
+\paragraph{Outline.} \Cref{sec:problem} formulates the hedging problem and its risk measures. \Cref{sec:benchmarks} develops the classical benchmarks and the two scaling laws. \Cref{sec:method} describes the deep hedging method, and \cref{sec:validation} the implementation and its validation. \Cref{sec:results} reports the experiments and \cref{sec:discussion} discusses their limitations.
+
+% =========================================================================
+\section{Problem formulation}
+\label{sec:problem}
+
+\subsection{Market, claim and trading strategy}
+
+We work on a filtered probability space $(\Omega,\mathcal F,(\mathcal F_t)_{t\in[0,T]},\Prob)$ supporting a single risky asset with price $S_t$. The interest rate is zero and, unless stated otherwise, $S$ follows a geometric Brownian motion (GBM) under the physical measure,
+\begin{equation}
+  \dd S_t = \mu S_t\,\dd t + \sigma S_t\,\dd W_t, \qquad S_0 = 100,\quad \sigma = 0.2,\quad \mu = 0 .
+  \label{eq:gbm}
+\end{equation}
+Trading takes place on the grid $t_k = k\,\Delta t$, $k=0,\dots,n$, with $\Delta t = T/n$ and $T=30/365$ years. We write $S_k = S_{t_k}$ and simulate \cref{eq:gbm} exactly on the grid:
+\begin{equation}
+  S_{k+1} = S_k \exp\!\Big( \big(\mu - \tfrac12\sigma^2\big)\Delta t + \sigma\sqrt{\Delta t}\, Z_{k+1} \Big),
+  \qquad Z_{k+1}\overset{\text{i.i.d.}}{\sim}\mathcal N(0,1).
+\end{equation}
+The hedger is short a European call with payoff $Z=(S_T-K)^+$ and strike $K=100$, so the option is at the money. A \emph{hedging strategy} is a sequence $\delta=(\delta_0,\dots,\delta_{n-1})$ in which $\delta_k$ is the number of shares held over $[t_k,t_{k+1})$. Each $\delta_k$ must be $\mathcal F_{t_k}$-measurable: it may depend on prices up to $S_k$ but never on $S_{k+1}$.
+
+\subsection{Profit and loss with proportional costs}
+
+Trading $\abs{\delta_k-\delta_{k-1}}$ shares at price $S_k$ costs $c\,S_k\abs{\delta_k-\delta_{k-1}}$, where $c$ is half the relative bid--ask spread. Our base case is $c=0.5\%$. The hedge starts flat and is liquidated at maturity, so with the conventions $\delta_{-1}=\delta_n=0$ the terminal profit and loss is
+\begin{equation}
+  \PL_T(\delta) \;=\; -Z \;+\; \sum_{k=0}^{n-1}\delta_k\,(S_{k+1}-S_k) \;-\; \sum_{k=0}^{n} c\,S_k\,\abs{\delta_k-\delta_{k-1}} .
+  \label{eq:pnl}
+\end{equation}
+Both the cost of entering the initial position and the cost of liquidating the final one are included. Omitting either flatters strategies that hold large positions. The option premium is deliberately \emph{excluded} from \cref{eq:pnl}: the premium the hedger needs to charge is an \emph{output} of the analysis (\cref{sec:indifference}), not an input.
+
+\subsection{Convex risk measures}
+
+Let $X$ denote a terminal P\&L, so that larger values are better. A map $\rho$ from random variables to $\R$ is a \emph{convex risk measure} \citep{follmer2016stochastic} if it is monotone ($X\le Y \Rightarrow \rho(X)\ge\rho(Y)$), convex, and cash-invariant ($\rho(X+m)=\rho(X)-m$ for $m\in\R$). We use two of them.
+
+\paragraph{Entropic risk.} For risk aversion $\lambda>0$,
+\begin{equation}
+  \rho_\lambda(X) = \frac1\lambda \log \E\big[e^{-\lambda X}\big].
+  \label{eq:entropic}
+\end{equation}
+Minimising $\rho_\lambda$ is equivalent to maximising expected exponential utility. The measure is smooth and every sample contributes to its gradient. On a batch $X_1,\dots,X_N$ it is estimated as $\lambda^{-1}\big(\operatorname{logsumexp}_i(-\lambda X_i)-\log N\big)$, which cannot overflow. A direct evaluation of $e^{-\lambda X}$ overflows in floating point once $\lambda\abs{X}$ exceeds roughly $700$.
+
+\paragraph{Expected shortfall.} For a level $\alpha\in(0,1)$, $\ES_\alpha(X)=\frac{1}{1-\alpha}\int_\alpha^1\VaR_u(X)\,\dd u$ is the average loss in the worst $(1-\alpha)$ fraction of outcomes. It is coherent \citep{artzner1999coherent} and admits the variational representation of \citet{rockafellar2000optimization},
+\begin{equation}
+  \ES_\alpha(X) = \min_{w\in\R}\;\Big\{\, w + \frac{1}{1-\alpha}\,\E\big[(-X-w)^+\big] \Big\},
+  \qquad w^\star = \VaR_\alpha(X).
+  \label{eq:ru}
+\end{equation}
+Both \cref{eq:entropic,eq:ru} belong to the class of optimised certainty equivalents \citep{bental2007old}. \Cref{eq:ru} turns the quantile-based $\ES_\alpha$ into an expectation, which can be minimised \emph{jointly} in $w$ and in the hedging strategy by stochastic gradient descent. In our implementation $w$ is a trainable parameter, not a fixed constant. All results are reported at $\alpha=0.95$ and evaluated with the sort-based estimator, which averages the worst $5\%$ of losses.
+
+\subsection{The hedging problem and the indifference price}
+\label{sec:indifference}
+
+The optimal hedging problem is
+\begin{equation}
+  \pi(-Z) \;=\; \inf_{\delta\ \text{adapted}}\; \rho\big(\PL_T(\delta)\big).
+  \label{eq:problem}
+\end{equation}
+Following \citet{buehler2019deep}, the \emph{indifference price} of the claim is $p(Z)=\pi(-Z)-\pi(0)$: by cash invariance it is the smallest premium $p$ for which the hedged short position $p+\PL_T(\delta^\star)$ is no riskier than doing nothing. With $\mu=0$ every hedge has zero expected trading gain and non-negative costs. Since both risk measures above satisfy $\rho(X)\ge-\E[X]$ (by Jensen's inequality for $\rho_\lambda$, and because $\ES_\alpha$ averages the worst outcomes), we get $\pi(0)=0$, attained by not trading. Hence
+\begin{equation}
+  p(Z) = \pi(-Z) = \min_\delta \rho\big(\PL_T(\delta)\big).
+\end{equation}
+\emph{Every $\ES_{95}$ value reported in this document is therefore a risk-adjusted premium}: the amount the hedger must charge to make the hedged short call acceptable at the $95\%$ expected-shortfall level. The Black--Scholes price $C_{\BS}=2.287$ is the frictionless, continuous-time limit of that number.
+
+% =========================================================================
+\section{Classical benchmarks and two scaling laws}
+\label{sec:benchmarks}
+
+\subsection{The Black--Scholes delta}
+
+With $r=0$, time to maturity $\tau=T-t$ and $d_1 = \big(\log(S/K)+\tfrac12\sigma^2\tau\big)/(\sigma\sqrt\tau)$, the call price and its first two sensitivities are
+\begin{equation}
+  C_{\BS} = S\,\Phi(d_1) - K\,\Phi(d_1-\sigma\sqrt\tau),\qquad
+  \Delta^{\BS} = \Phi(d_1),\qquad
+  \Gamma = \frac{\varphi(d_1)}{S\sigma\sqrt\tau},
+\end{equation}
+where $\Phi$ and $\varphi$ are the standard normal distribution and density functions. The \emph{naive} benchmark rebalances to $\delta_k=\Delta^{\BS}(S_k,\tau_k)$ at every date and ignores costs when choosing positions, although the costs are of course charged in \cref{eq:pnl}.
+
+\subsection{Discrete hedging error without costs}
+\label{sec:discrete-error}
+
+\begin{proposition}[Leading-order discrete hedging error]
+\label{prop:discrete}
+Let $c=0$, $\mu=0$ and $S_0=K$. To leading order in $\Delta t$, the P\&L of the discrete Black--Scholes delta hedge satisfies
+\begin{equation}
+  \E[\PL_T] = -C_{\BS}, \qquad
+  \operatorname{sd}(\PL_T) \;\simeq\; \frac{\sigma S_0\sqrt{T}}{\sqrt{8n}} \;=\; \sqrt{\frac{\pi}{4}}\,\frac{\sigma\,\mathcal V}{\sqrt n},
+  \label{eq:discrete-error}
+\end{equation}
+where $\mathcal V = S_0\varphi(d_1)\sqrt{T}\approx S_0\sqrt{T/(2\pi)}$ is the at-the-money vega.
+\end{proposition}
+
+\begin{proof}[Derivation]
+Over one step, the hedged short call earns $\delta_k\Delta S_k - \Delta C_k$. A second-order Taylor expansion and the Black--Scholes equation $\partial_t C = -\tfrac12\sigma^2S^2\Gamma$ give the local error
+\begin{equation*}
+  \varepsilon_k \simeq \tfrac12\,\Gamma_k S_k^2\big(\sigma^2\Delta t - R_k^2\big),\qquad R_k = \Delta S_k/S_k .
+\end{equation*}
+Since $R_k\approx\sigma\sqrt{\Delta t}\,Z$, we have $\operatorname{Var}(R_k^2)=2\sigma^4\Delta t^2$. The local errors are uncorrelated martingale increments, so
+\begin{equation*}
+  \operatorname{Var}(\PL_T) \simeq \sum_k \tfrac14\,\E[\Gamma_k^2S_k^4]\,2\sigma^4\Delta t^2
+  \;\simeq\; \frac{\sigma^4\Delta t}{2}\int_0^T \E\big[\Gamma_t^2S_t^4\big]\,\dd t .
+\end{equation*}
+At the money, $\Gamma_t^2S_t^4 \approx K^2\varphi(d_1)^2/(\sigma^2\tau)$ with $d_1\approx\log(S_t/K)/(\sigma\sqrt\tau)$ and $\log(S_t/K)\sim\mathcal N(0,\sigma^2 t)$. The Gaussian integral $\E[e^{-d_1^2}]=\sqrt{\tau/(\tau+2t)}$ then gives
+\begin{equation*}
+  \E\big[\Gamma_t^2S_t^4\big]\approx\frac{K^2}{2\pi\sigma^2\sqrt{\tau(2T-\tau)}},
+  \qquad
+  \int_0^T\frac{\dd\tau}{\sqrt{\tau(2T-\tau)}}=\frac{\pi}{2},
+\end{equation*}
+hence $\operatorname{Var}(\PL_T)\simeq\sigma^2K^2T/(8n)$. The mean follows from the martingale property of $\sum_k\delta_k\Delta S_k$ under $\mu=0$, where $\Prob$ is also the pricing measure.
+\end{proof}
+
+For our parameters the constant is $\sigma S_0\sqrt{T}/\sqrt8 = 2.027$, so that, for example, $\operatorname{sd}(\PL_T)\approx 0.37$ at $n=30$.
+
+\subsection{Transaction costs and the optimal rebalancing frequency}
+\label{sec:cost-scaling}
+
+Between two dates the delta moves by $\Delta\delta_k \approx \Gamma_kS_k\sigma\sqrt{\Delta t}\,Z$, so the expected cost of one rebalancing is $c\,\sigma\sqrt{\Delta t}\sqrt{2/\pi}\;\E[\Gamma_kS_k^2]$. The same Gaussian computation as above gives $\E[\Gamma_tS_t^2]\approx K/(\sigma\sqrt{2\pi T})$, which is constant in time, and summing over the $n$ dates yields
+\begin{equation}
+  \E\Big[\sum_{k=1}^{n-1} c\,S_k\abs{\Delta\delta_k}\Big] \;\simeq\; \frac{cK\sqrt{n}}{\pi}.
+  \label{eq:cost-scaling}
+\end{equation}
+The entry and exit trades add $c\,S_0\Delta^{\BS}_0 + c\,\E[S_T\ind_{S_T>K}] = 2cS_0\Phi(\sigma\sqrt T/2)\approx 0.51$. At $n=80$ and $c=0.5\%$ the prediction is $1.42+0.51=1.94$, against a simulated mean cost of $1.93$ (\cref{tab:frictions}). Costs therefore grow like $\sqrt n$ while the replication error decays like $1/\sqrt n$, which is the mechanism behind Leland's volatility adjustment \citep{leland1985option}. Approximating $\ES_{95}$ by $C_{\BS}$ plus the expected cost plus $\kappa_{0.95}$ standard deviations, with $\kappa_{0.95}=\varphi(\Phi^{-1}(0.95))/0.05=2.06$ the Gaussian expected-shortfall multiplier, and minimising over $n$ gives
+\begin{equation}
+  n^\star \;\approx\; \frac{\pi\,\kappa_{0.95}\,\sigma\sqrt T}{\sqrt8\,c} \;\approx\; 26 .
+  \label{eq:nstar}
+\end{equation}
+The Gaussian approximation ignores the skewness of the P\&L, so \cref{eq:nstar} locates the optimum but underestimates the risk level.
+
+\subsection{The Whalley--Wilmott no-transaction band}
+\label{sec:ww}
+
+For an exponential-utility hedger with absolute risk aversion $\lambda$, the small-cost asymptotics of \citet{whalley1997asymptotic} give the optimal policy: do nothing while the position lies within a band around the Black--Scholes delta, and otherwise trade to the nearest edge of the band. The band has half-width
+\begin{equation}
+  h(S,\tau) = \left(\frac{3\,c\,S\,\Gamma(S,\tau)^2}{2\lambda}\right)^{1/3},
+  \qquad
+  \delta_k = \clip\big(\delta_{k-1},\; \Delta^{\BS}_k-h_k,\; \Delta^{\BS}_k+h_k\big).
+  \label{eq:ww}
+\end{equation}
+At the money and half-way to maturity, $h\approx0.09$ for $\lambda=10$. The band is the strongest classical benchmark for this problem, but it is only asymptotically optimal (as $c\to0$), it targets exponential utility rather than $\ES_{95}$, and it requires $\Gamma$ in closed form. Our default uses $\lambda=10$. For fairness we also report a band whose $\lambda$ is tuned to minimise $\ES_{95}$ on an independent set of paths: the best value is $\lambda=5$.
+
+% =========================================================================
+\section{Deep hedging}
+\label{sec:method}
+
+\subsection{Policy parametrisation}
+
+The hedge is a feed-forward network $f_\theta$ applied at every date with \emph{shared} weights:
+\begin{equation}
+  \delta_k = f_\theta(x_k),\qquad
+  x_k = \Big(\log\frac{S_k}{K},\ \frac{\tau_k}{T},\ \delta_{k-1}\Big)\in\R^3 .
+  \label{eq:policy}
+\end{equation}
+The network has three hidden layers of 64 ReLU units and a linear output, for $8{,}641$ parameters. Three design choices matter:
+\begin{itemize}
+  \item \emph{Time as an input.} Passing $\tau_k/T$ as a feature, rather than training one network per date, keeps the parameter count independent of $n$ and encodes the stationarity of the problem.
+  \item \emph{The previous position as an input.} With costs, the current holding is part of the Markov state of the control problem: the optimal trade depends on where the hedger \emph{is}, not only on where the delta \emph{is}. Without $\delta_{k-1}$, inertia cannot be represented. In the frictionless case the optimal policy does not depend on it, which gives a useful diagnostic (\cref{sec:res-zero}).
+  \item \emph{Unbounded output.} The position is not squashed into $[0,1]$: nothing forces the optimal hedge of a risk-averse agent to lie within the range of the delta.
+\end{itemize}
+
+\subsection{Differentiable rollout and pathwise gradients}
+
+Because the hedger has no market impact, the simulated paths do not depend on $\theta$. The training objective is
+\begin{equation}
+  J(\theta) = \rho\big(\PL_T(\delta^\theta)\big), \qquad
+  \widehat J(\theta) = \widehat\rho\Big(\big\{\PL_T^{(i)}(\theta)\big\}_{i=1}^N\Big),
+\end{equation}
+where $\widehat\rho$ is the batch estimator of the risk measure. Every operation in \cref{eq:pnl,eq:policy} is differentiable almost everywhere, so automatic differentiation gives the exact gradient $\nabla_\theta\widehat J$. This is the \emph{pathwise} (reparameterisation) estimator \citep{glasserman2003monte,mohamed2020monte}. Through the input $\delta_{k-1}$, each position depends on all earlier ones:
+\begin{equation}
+  \frac{\dd\delta_k}{\dd\theta} = \frac{\partial f_\theta}{\partial\theta}(x_k) + \frac{\partial f_\theta}{\partial\delta_{k-1}}(x_k)\,\frac{\dd\delta_{k-1}}{\dd\theta}.
+\end{equation}
+The unrolled computation graph is therefore a recurrent network of depth $n$. As is standard for recurrent networks \citep{pascanu2013difficulty}, we clip the gradient norm at $5$.
+
+\paragraph{Causality.} The rollout computes $\delta_k$ from $x_k$ \emph{before} it reads $S_{k+1}$. Reversing that order is easy to do by accident: an off-by-one index in the feature construction suffices. It silently produces a hedge that knows the next price move, and \cref{sec:validation} shows what that looks like.
+
+\subsection{Training procedure}
+
+\Cref{alg:training} summarises one training phase. Each iteration draws a fresh batch of paths, so there is no fixed training set and no overfitting to a finite sample. Simulation under GBM is cheap enough for this infinite-data regime. We use Adam \citep{kingma2015adam} with a step schedule that halves the learning rate every quarter of the run.
+
+\begin{algorithm}[t]
+\caption{One phase of deep hedging training.}
+\label{alg:training}
+\begin{algorithmic}[1]
+\Require simulator, policy $f_\theta$, risk estimator $\widehat\rho$ (with threshold $w$ for $\ES$), batch size $N$, iterations $I$
+\For{$i = 1,\dots,I$}
+  \State draw $N$ fresh paths $\big(S^{(j)}_0,\dots,S^{(j)}_n\big)_{j\le N}$ \Comment{new paths every iteration}
+  \State $\delta_{-1}\gets 0$, \quad $\PL \gets -(S_n-K)^+$
+  \For{$k = 0,\dots,n-1$}
+    \State $\delta_k \gets f_\theta\big(\log(S_k/K),\,\tau_k/T,\,\delta_{k-1}\big)$ \Comment{uses $\mathcal F_{t_k}$ only}
+    \State $\PL \gets \PL + \delta_k(S_{k+1}-S_k) - c\,S_k\abs{\delta_k-\delta_{k-1}}$
+  \EndFor
+  \State $\PL \gets \PL - c\,S_n\abs{\delta_{n-1}}$ \Comment{liquidation at maturity}
+  \State $L \gets \widehat\rho(\PL)$; \ $g \gets \nabla_{(\theta,w)}L$ by backpropagation; \ clip $\lVert g\rVert\le 5$
+  \State Adam step on $(\theta,w)$; learning-rate schedule step
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Two-phase optimisation of expected shortfall.} The gradient of the sample version of \cref{eq:ru} with respect to $\theta$ is
+\begin{equation}
+  \nabla_\theta \widehat\ES = -\frac{1}{(1-\alpha)N}\sum_{i=1}^N \ind\{-\PL^{(i)}>w\}\,\nabla_\theta\PL^{(i)},
+\end{equation}
+so only the samples in the tail ($5\%$ of the batch) carry any signal. Trained this way from a random initialisation, our first attempt converged to $\ES_{95}=7.60$, worse than the naive Black--Scholes hedge. We therefore train in two phases:
+\begin{enumerate}[label=(\alph*)]
+  \item \emph{Pre-training} on the entropic risk $\rho_{10}$, whose gradient uses the whole batch ($N=4{,}096$, $2{,}000$ iterations, learning rate $2\times10^{-3}$).
+  \item \emph{Fine-tuning} on $\ES_{95}$ with a four times larger batch ($N=16{,}384$, so about $820$ tail samples per step), $1{,}500$ iterations and a learning rate of $10^{-4}$. The threshold $w$ is \emph{warm-started} at the empirical $\VaR_{95}$ of the pre-trained policy. Starting from $w=0$, far from $w^\star\approx\VaR_{95}$, produces a large first gradient step that can destroy a good policy.
+\end{enumerate}
+The full training run consumes about $33$ million simulated paths. \Cref{tab:hyper} in the appendix lists all hyper-parameters.
+
+\subsection{Why not model-free reinforcement learning?}
+\label{sec:pathwise-vs-rl}
+
+Model-free reinforcement learning \citep{kolm2019dynamic,cao2021deep} treats the market as a black box. With a stochastic policy $a_k = f_\theta(x_k)+\sigma_e\varepsilon_k$, it estimates the gradient of $J(\theta)=\E[L]$ with the score-function, or REINFORCE, identity \citep{williams1992simple}:
+\begin{equation}
+  \nabla_\theta J = \E\Big[L\,\sum_{k=0}^{n-1}\nabla_\theta\log\pi_\theta(a_k\mid x_k)\Big]
+  = \E\Big[L\,\sum_{k=0}^{n-1}\frac{\varepsilon_k}{\sigma_e}\,\nabla_\theta f_\theta(x_k)\Big].
+  \label{eq:reinforce}
+\end{equation}
+The estimator is unbiased, but it multiplies the whole-path loss $L$ by a sum of $n$ independent noise terms, each scaled by $1/\sigma_e$. Its variance therefore grows with the horizon. The pathwise estimator differentiates $L$ itself and uses the same random draws for every parameter. When a differentiable simulator is available, as it is here by construction, discarding its derivatives is a self-imposed handicap. \Cref{sec:res-gradients} measures how large that handicap is.
+
+% =========================================================================
+\section{Implementation and validation}
+\label{sec:validation}
+
+\subsection{Software architecture}
+
+All numerical code is written in PyTorch and lives in a small set of tested modules (\cref{tab:modules}). The notebooks are thin narrative layers that reload cached results rather than retraining. Every experiment is a standalone, seeded script, and every figure in this report is regenerated from saved results and models by a single script (\cref{app:repro}).
+
+\begin{table}[h]
+\centering
+\caption{Code organisation (\texttt{src/}).}
+\label{tab:modules}
+\small
+\begin{tabularx}{0.92\textwidth}{@{}>{\ttfamily}l X@{}}
+\toprule
+\normalfont\textbf{Module} & \textbf{Role} \\
+\midrule
+simulator.py & Vectorised, exact GBM path simulation \\
+heston.py & Heston paths, Euler scheme with full truncation \\
+black\_scholes.py & Price, delta, gamma; replay of the discrete delta hedge \\
+costs.py & Proportional costs; Whalley--Wilmott band and its replay \\
+risk\_measures.py & Entropic risk (log-sum-exp); $\ES_\alpha$ with trainable threshold \\
+network.py & Time-shared MLP hedging policy \\
+hedging\_env.py & Differentiable rollout: the core of deep hedging \\
+train.py & Generic training loop (any path simulator) \\
+test\_consistency.py & Numerical consistency checks of \cref{sec:checks} \\
+exp1--exp5\_*.py & The five experiments of \cref{sec:results} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Consistency checks}
+\label{sec:checks}
+
+We ran the following checks before training any network.
+
+\paragraph{Rollout versus analytical replay.} The generic differentiable rollout, fed the analytical Black--Scholes delta as its ``policy'', must reproduce the P\&L of the independently written discrete delta-hedge replay. On $20{,}000$ paths the maximum absolute difference is $1.9\times10^{-6}$, which is single-precision round-off. This validates the whole accounting of \cref{eq:pnl} (costs, liquidation, sign of the payoff) independently of any learning.
+
+\paragraph{Look-ahead bias.} We deliberately built a leaky rollout that computes $\delta_k$ from $S_{k+1}$. On the same paths and with the same policy, \cref{tab:leak} shows the outcome. A causal hedge without costs and with zero drift must lose the option price on average. The leaky one appears to almost break even, which is an arbitrage and therefore a bug. Any training run whose mean P\&L is noticeably above $-C_{\BS}$ in this setting should be treated as suspect.
+
+\begin{table}[h]
+\centering
+\caption{Signature of look-ahead bias ($c=0$, $n=30$, $20{,}000$ paths, Black--Scholes delta policy).}
+\label{tab:leak}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Rollout & mean P\&L & std P\&L \\
+\midrule
+Causal ($\delta_k$ uses $S_k$) & $-2.287$ & $0.354$ \\
+Leaky ($\delta_k$ uses $S_{k+1}$) & $-0.036$ & $0.862$ \\
+\midrule
+Theory: $-C_{\BS}$ & $-2.287$ & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Risk measures.} The log-sum-exp implementation of $\rho_\lambda$ stays finite at $\lambda=300$, where a naive implementation overflows. The trainable threshold $w$ of \cref{eq:ru}, optimised on its own over a fixed Gaussian sample, reproduces the sort-based empirical $\ES_{95}$ to all printed digits ($5.1334$ in both cases).
+
+% =========================================================================
+\section{Results}
+\label{sec:results}
+
+Unless stated otherwise, $S_0=K=100$, $\sigma=20\%$, $r=\mu=0$, $T=30$ calendar days, $c=0.5\%$ and $\alpha=0.95$. All strategies are evaluated on a common set of $200{,}000$ freshly simulated paths that were never used in training. On this set the bootstrap standard error of $\ES_{95}$ is between $0.002$ and $0.004$ for every strategy.
+
+\subsection{Scaling laws of the discrete Black--Scholes hedge}
+\label{sec:res-scaling}
+
+\Cref{fig:scaling}(a) confirms \cref{prop:discrete}. The fitted log--log slope of $\operatorname{sd}(\PL_T)$ against $n$ is $-0.486$, against a theoretical $-0.5$. More precisely, $\sqrt n\,\operatorname{sd}(\PL_T)$ rises from $1.88$ at $n=5$ to $2.01$ at $n=500$ and approaches the predicted constant $2.027$ from below. The residual gap at small $n$ is the higher-order correction neglected in the derivation. With costs (panel b), $\ES_{95}$ has an interior minimum at $n=20$, consistent with the estimate $n^\star\approx26$ of \cref{eq:nstar}. Beyond it, costs dominate and the risk grows with $n$, roughly as $\sqrt{n}$. At $n=80$, the frequency used in the remaining experiments (about three rebalances per trading day), the naive hedge is therefore operating well past its own optimum. This is deliberate: it is the regime in which ignoring costs is most expensive, and in which a cost-aware policy has the most to gain.
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_scaling.pdf}
+\caption{Discrete Black--Scholes delta hedge. (a) Without costs, the standard deviation of the hedging P\&L decays as $n^{-1/2}$. The dashed line is the leading-order prediction of \cref{prop:discrete}; it has no fitted parameter. (b) With proportional costs $c=0.5\%$, $\ES_{95}$ has an interior minimum in the rebalancing frequency. Each point uses $100{,}000$ paths.}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{Frictionless limit: recovering the Black--Scholes delta}
+\label{sec:res-zero}
+
+Without costs the optimal hedge is known in continuous time, which makes this the natural end-to-end test of the pipeline. We trained the network with $c=0$, $n=30$ and the entropic risk $\rho_{10}$ as the objective (4{,}000 iterations, batch $8{,}192$).
+
+\Cref{fig:zero}(a) compares the learned policy with $\Delta^{\BS}$ half-way to maturity, for five values of the previous position $\delta_{k-1}$. Inside the shaded region, which contains $98\%$ of the simulated spot prices at that date, the five curves nearly coincide with each other and with $\Delta^{\BS}$. As expected, the learned policy has become almost independent of $\delta_{k-1}$. It departs from $\Delta^{\BS}$ only at combinations of spot and previous position that are essentially never visited during training, such as $S=75$ with $\delta_{k-1}=1$, where any function approximator is extrapolating. Along simulated paths, which is what matters for the P\&L, the mean absolute deviation $\abs{\delta_k-\Delta^{\BS}_k}$ is $0.050$ (99th percentile $0.154$). It grows from $0.015$ at the first date to $0.075$ at the last, where the delta is steepest.
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_zero_cost.pdf}
+\caption{Frictionless case ($c=0$, $n=30$). (a) Learned position against spot at $\tau/T=0.5$ for five previous positions $\delta_{k-1}$ (light to dark), with the Black--Scholes delta (dashed). The grey band contains $98\%$ of simulated spot prices at that date. (b) Terminal P\&L distributions on $200{,}000$ evaluation paths (log scale): the learned hedge trades a wider body for a thinner left tail.}
+\label{fig:zero}
+\end{figure}
+
+\Cref{tab:zero} is more informative than a pointwise comparison. Both hedges have a mean P\&L of exactly $-C_{\BS}$, so the network has found no spurious arbitrage. The learned hedge has a \emph{higher} standard deviation ($0.50$ against $0.36$), but a \emph{lower} entropic risk, the objective it was trained on ($3.11$ against $4.07$), and an equal $\ES_{95}$. Its P\&L is positively skewed ($+0.56$, against $-0.26$ for the delta hedge). This is not a training failure. In discrete time the market is incomplete, and the Black--Scholes delta, which is optimal only in the continuous-time limit, does not minimise the entropic risk. With $\lambda\operatorname{sd}(\PL)\approx4$ the objective is dominated by the left tail, and the network gives up variance to thin it. The entropic estimate is itself tail-driven. On three further independent sets of $200{,}000$ paths it ranges from $2.96$ to $3.04$ for the learned hedge and from $3.69$ to $4.09$ for the delta hedge, so the ranking is stable. The frictionless test thus validates the pipeline and also shows that the network optimises its objective rather than imitating the formula.
+
+\begin{table}[h]
+\centering
+\caption{Frictionless case: learned policy versus discrete Black--Scholes delta ($n=30$, $200{,}000$ evaluation paths).}
+\label{tab:zero}
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Strategy & mean P\&L & std & skewness & $\rho_{10}$ (training objective) & $\ES_{95}$ \\
+\midrule
+Black--Scholes delta & $-2.287$ & $0.358$ & $-0.26$ & $4.07$ & $3.118$ \\
+Deep hedge           & $-2.287$ & $0.502$ & $+0.56$ & $\mathbf{3.11}$ & $\mathbf{3.106}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Main result: hedging under proportional costs}
+\label{sec:res-frictions}
+
+We now set $c=0.5\%$ and $n=80$ and train the policy with the two-phase procedure, finishing on $\ES_{95}$. \Cref{tab:frictions,fig:frictions} compare it with the benchmarks on the common evaluation set.
+
+\begin{table}[h]
+\centering
+\caption{Hedging a 30-day ATM call under proportional costs ($c=0.5\%$, $n=80$; $200{,}000$ evaluation paths). $\ES_{95}$ is the risk-adjusted premium of \cref{sec:indifference}; bootstrap standard errors in parentheses. Cost and turnover include entry and liquidation.}
+\label{tab:frictions}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Strategy & $\ES_{95}$ & mean P\&L & std & skewness & mean cost & turnover \\
+\midrule
+Black--Scholes delta              & $5.616\ (0.004)$ & $-4.215$ & $0.638$ & $-0.33$ & $1.928$ & $3.83$ \\
+Whalley--Wilmott, $\lambda=10$    & $4.462\ (0.003)$ & $-3.246$ & $0.545$ & $-0.27$ & $0.958$ & $1.89$ \\
+Whalley--Wilmott, tuned $\lambda=5$ & $4.453\ (0.004)$ & $-3.181$ & $0.591$ & $-0.15$ & $0.893$ & $1.76$ \\
+Deep hedge                        & $\mathbf{4.218}\ (0.002)$ & $-3.433$ & $\mathbf{0.479}$ & $+0.63$ & $1.147$ & $2.28$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_frictions.pdf}
+\caption{Hedging under proportional costs ($c=0.5\%$, $n=80$). (a) $\ES_{95}$ of the terminal P\&L. (b) P\&L distributions; dotted vertical lines mark $-\ES_{95}$ for each strategy. The learned hedge has the most concentrated distribution and the thinnest left tail.}
+\label{fig:frictions}
+\end{figure}
+
+The learned policy attains $\ES_{95}=4.218$. That is $24.9\%$ below the naive delta hedge and $5.3\%$ below the best Whalley--Wilmott band. The paired bootstrap difference with the tuned band is $0.235\pm0.004$, so the improvement is not Monte Carlo noise. Three further observations help interpret the result.
+
+\begin{itemize}
+  \item \emph{The naive hedge's problem is cost, not risk.} Its mean cost of $1.93$ matches the prediction $1.94$ of \cref{eq:cost-scaling} and explains almost all of the gap between its mean P\&L and $-C_{\BS}$. The other strategies cut turnover by $40\%$ to $54\%$.
+  \item \emph{The learned hedge does not win by trading less.} Both Whalley--Wilmott bands are cheaper to run ($0.89$ to $0.96$ in costs against $1.15$). The network spends $0.19$ to $0.25$ more on costs and buys a markedly better distribution with it: the lowest standard deviation, and positive rather than negative skew. Under a tail-risk objective that is the right trade, and the band, derived for a different criterion in the small-cost limit, cannot express it.
+  \item \emph{In premium terms}, a dealer using the learned hedge needs to charge $4.22$ to make the short call acceptable at the $\ES_{95}$ level, against $4.45$ with the best band and $5.62$ with the naive delta. The frictionless Black--Scholes price of the same claim is $2.29$.
+\end{itemize}
+
+\subsection{Anatomy of the learned policy}
+\label{sec:res-policy}
+
+\Cref{fig:policy}(a) shows the learned position as a function of the spot for five previous positions, half-way to maturity, together with $\Delta^{\BS}$ and the Whalley--Wilmott band. Unlike in the frictionless case (\cref{fig:zero}a), the curves are now widely separated: the new position depends strongly on the old one, so the network has learned inertia. Panel (b) isolates that dependence at the money by plotting the new position against the previous one, which we call the \emph{response function} of each policy:
+\begin{itemize}
+  \item the Black--Scholes delta is a horizontal line: it always trades back to $0.508$, whatever the starting point;
+  \item the Whalley--Wilmott band follows the diagonal ``no trade'' line inside $[0.418,\,0.598]$ and is flat outside it;
+  \item the learned policy is close to affine, $\delta_k\approx 0.26+0.53\,\delta_{k-1}$ on the range of positions visited in practice. It closes roughly half of the gap to its fixed point $0.553$ at every date.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_policy.pdf}
+\caption{Anatomy of the learned policy under costs ($c=0.5\%$, $n=80$, $\tau/T=0.5$). (a) Learned position against spot for five previous positions $\delta_{k-1}$ (light to dark), with the Black--Scholes delta (dashed) and the Whalley--Wilmott band (orange, $\lambda=10$). The grey band contains $98\%$ of simulated spot prices at that date. (b) Response function at $S_k=K$: new position against previous position. The diagonal is ``no trade''; the band rule is flat--diagonal--flat; the learned rule is a partial adjustment.}
+\label{fig:policy}
+\end{figure}
+
+The network has therefore rediscovered the economic principle behind the band, \emph{do not chase the delta when trading is costly}, but in a different functional form. Partial adjustment towards a moving target is the exact optimum when costs are quadratic \citep{garleanu2013dynamic}. For proportional costs the exact optimum is a band, but the band is optimal for exponential utility and small costs, not for $\ES_{95}$ at $c=0.5\%$. A smooth ReLU network trained by stochastic gradients also favours smooth rules. Whichever explanation dominates, \cref{tab:frictions} shows that the smooth rule performs better on the criterion that matters here. The fixed point lies slightly above the delta ($0.553$ against $0.508$): at the money, the policy holds marginally more of the underlying than $\Delta^{\BS}$.
+
+\subsection{Pathwise versus score-function gradients}
+\label{sec:res-gradients}
+
+To isolate the mechanism that separates deep hedging from model-free reinforcement learning, we compare the two gradient estimators of \cref{sec:pathwise-vs-rl} on the same objective, $\E[-\PL_T]$ with costs, at the same randomly initialised policy (two hidden layers of 32 units, Gaussian exploration $\sigma_e=0.05$). For each horizon $n$ we compute 40 independent gradient estimates from batches of $2{,}000$ paths and report the norm of the per-parameter standard deviation.
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_gradient_variance.pdf}
+\caption{Standard deviation of two unbiased estimators of the same policy gradient, against the hedging horizon (40 repetitions, batch $2{,}000$). Arrows give the ratio at $n=5$ and $n=80$.}
+\label{fig:gradients}
+\end{figure}
+
+\Cref{fig:gradients} shows a gap of more than an order of magnitude that widens with the horizon. The standard-deviation ratio grows from $30$ at $n=5$ to $255$ at $n=80$. The REINFORCE noise grows roughly as $n^{0.65}$, while the pathwise noise is flat (fitted slope $-0.09$). Since the number of samples needed for a given gradient accuracy scales with the variance, at $n=80$ the score-function estimator needs about $255^2\approx65{,}000$ times more paths to match a single pathwise estimate. Baselines and other control variates would narrow this gap but would not remove its growth with $n$, which comes from the sum over dates in \cref{eq:reinforce}. When the simulator is differentiable, as it always is for synthetic training data, backpropagating through it is the natural choice.
+
+\subsection{Out-of-distribution robustness: stochastic volatility}
+\label{sec:res-heston}
+
+Finally, we evaluate the policy trained on GBM, without modification, on paths from the Heston model \citep{heston1993closed}:
+\begin{equation}
+  \dd S_t = S_t\sqrt{v_t}\,\dd W^S_t,\qquad
+  \dd v_t = \kappa(\bar v - v_t)\,\dd t + \xi\sqrt{v_t}\,\dd W^v_t,\qquad
+  \dd\langle W^S,W^v\rangle_t = \varrho\,\dd t,
+\end{equation}
+with $\kappa=2$, $\bar v=v_0=0.04$, $\xi=0.5$ and $\varrho=-0.7$. These parameters give a pronounced leverage effect and a Feller ratio $2\kappa\bar v/\xi^2=0.64<1$, so the variance process reaches zero. We discretise with the full-truncation Euler scheme of \citet{lord2010comparison}, which replaces $v$ by $v^+$ in the drift and diffusion terms. The classical benchmarks use the plausible but misspecified constant volatility $\sigma=\sqrt{\bar v}=20\%$, which is what a practitioner without a stochastic-volatility model would plug in. A second deep hedge, with the same architecture and training recipe, is trained directly on the Heston simulator. It needs no Heston delta, only paths. All four strategies are evaluated on the same $200{,}000$ Heston paths.
+
+\begin{figure}[t]
+\centering
+\includegraphics{fig_heston.pdf}
+\caption{$\ES_{95}$ on Heston paths ($c=0.5\%$, $n=80$). Classical benchmarks use $\sigma=\sqrt{\bar v}$. Light blue: deep hedge trained on GBM and applied zero-shot. Dark blue: the same architecture retrained on the Heston simulator.}
+\label{fig:heston}
+\end{figure}
+
+\begin{table}[h]
+\centering
+\caption{Degradation under Heston dynamics: $\ES_{95}$ on GBM (\cref{tab:frictions}) and on Heston paths.}
+\label{tab:heston}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Strategy & GBM & Heston & change \\
+\midrule
+Black--Scholes delta ($\sigma=20\%$)        & $5.616$ & $6.176$ & $+10.0\%$ \\
+Whalley--Wilmott, $\lambda=10$ ($\sigma=20\%$) & $4.462$ & $4.865$ & $+9.0\%$ \\
+Deep hedge, trained on GBM (zero-shot)       & $4.218$ & $4.662$ & $+10.5\%$ \\
+Deep hedge, retrained on Heston              & --      & $\mathbf{4.486}$ & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All three hedges trained or derived under GBM degrade by $9\%$ to $11\%$ (\cref{tab:heston,fig:heston}). The learned policy has no special fragility, and since it started lower it remains the best of the three. Retraining on the Heston simulator lowers $\ES_{95}$ from $4.662$ to $4.486$, recovering $40\%$ of the degradation without any analytical work. The remaining gap has a clear cause: the policy observes only $(S_k,\tau_k,\delta_{k-1})$, not the current variance $v_k$, so it cannot condition its hedge on the volatility regime. Adding $v_k$, or an observable proxy such as implied volatility, to the state is the obvious next step.
+
+% =========================================================================
+\section{Discussion and limitations}
+\label{sec:discussion}
+
+The experiments support three conclusions. First, the implementation is sound: it reproduces two analytical scaling laws, matches an independent analytical replay to round-off, and recovers the frictionless hedge on the states that matter. Second, under realistic frictions, direct optimisation of a tail-risk measure beats the best closed-form benchmark by a statistically unambiguous margin. It does so by learning a cost-aware policy whose structure, partial adjustment towards a target, can be read off the network. Third, differentiating through the simulator, rather than treating it as a black box, is what makes the optimisation practical.
+
+The results also have limits that a reader should keep in mind.
+\begin{itemize}
+  \item \textbf{Training variability.} Each policy comes from a single training run with a single architecture. The reported standard errors measure evaluation noise only. Variability across training seeds is probably larger and has not been measured.
+  \item \textbf{One claim, one market.} All results concern a 30-day at-the-money call with one cost level and one Heston parameter set. The pipeline is generic, but the numbers are not.
+  \item \textbf{Benchmarks.} The Whalley--Wilmott band is an asymptotic heuristic. We tuned its single parameter, but richer classical alternatives, such as bands obtained by solving the Hodges--Neuberger problem numerically, were not considered. Likewise, no full actor--critic agent was trained: \cref{sec:res-gradients} compares gradient estimators, not converged policies.
+  \item \textbf{Synthetic data only.} All paths are simulated. No calibration to market data and no back-test on historical prices was performed.
+  \item \textbf{Cost model.} Costs are proportional and symmetric. Market impact, fixed fees and asymmetric spreads are absent.
+\end{itemize}
+
+Natural extensions, in decreasing order of expected value, are: adding volatility information to the state and calibrating the simulator to an implied-volatility surface; back-testing the trained policies on historical index paths; repeating the main experiment over several training seeds and cost levels; and moving to path-dependent claims, such as barriers or Asians, for which a recurrent policy becomes necessary rather than optional.
+
+% =========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Deep hedging replaces the question ``what is the formula for the hedge?'' with ``what hedge minimises my risk on paths I can simulate?''. In the frictionless limit the answer coincides with the Black--Scholes delta on the states that matter, while still improving the entropic objective in discrete time. Under proportional costs, where no formula exists, the learned policy reduces the risk-adjusted premium of a short call by a quarter relative to the naive delta and by $5\%$ relative to a tuned Whalley--Wilmott band. Along the way it rediscovers, in smooth form, the inertia that makes hedging under costs economical. The same training loop transfers to a new market model by swapping the simulator. Everything in this report, from the scaling laws to the final figures, can be regenerated from the public code repository.
+
+% =========================================================================
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% =========================================================================
+\appendix
+\section{Hyper-parameters}
+\label{app:hyper}
+
+\begin{table}[h]
+\centering
+\caption{Training configurations. Adam with a step schedule (learning rate halved every quarter of a phase), gradient norm clipped at 5, fresh paths at every iteration. In phase B the threshold $w$ starts at the empirical $\VaR_{95}$ of the phase-A policy.}
+\label{tab:hyper}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & Frictionless (\cref{sec:res-zero}) & Costs (\cref{sec:res-frictions}) & Heston (\cref{sec:res-heston}) \\
+\midrule
+Rebalancing dates $n$       & 30 & 80 & 80 \\
+Cost rate $c$               & 0 & $0.5\%$ & $0.5\%$ \\
+Network (hidden layers $\times$ units) & $3\times64$ & $3\times64$ & $3\times64$ \\
+Phase A objective           & $\rho_{10}$ & $\rho_{10}$ & $\rho_{10}$ \\
+Phase A batch / iterations / lr & $8{,}192$ / $4{,}000$ / $2\times10^{-3}$ & $4{,}096$ / $2{,}000$ / $2\times10^{-3}$ & $4{,}096$ / $2{,}000$ / $2\times10^{-3}$ \\
+Phase B objective           & -- & $\ES_{95}$, warm-started $w$ & $\ES_{95}$, warm-started $w$ \\
+Phase B batch / iterations / lr & -- & $16{,}384$ / $1{,}500$ / $10^{-4}$ & $16{,}384$ / $1{,}500$ / $10^{-4}$ \\
+Path simulator              & GBM & GBM & Heston \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Reproducibility}
+\label{app:repro}
+
+All experiments are seeded, and the Python environment is given in \texttt{requirements.txt}.
+\begingroup\raggedright
+\begin{enumerate}
+  \item From \texttt{src/}, \texttt{python test\_consistency.py} runs the checks of \cref{sec:checks}.
+  \item From \texttt{src/}, the scripts \texttt{exp1\_costs\_scaling.py} to \texttt{exp5\_pathwise\_vs\_reinforce.py}, run in that order, reproduce the five experiments and write \texttt{report/exp*\_results.json} and \texttt{models/*.pt}. Experiment 4 reloads the policy saved by experiment 3.
+  \item \texttt{python report/latex/make\_figures.py} regenerates every figure of this report and the auxiliary statistics in \texttt{figure\_stats.json} from those files, without retraining.
+  \item From \texttt{report/latex/}, \texttt{tectonic main.tex} or \texttt{latexmk -xelatex main.tex} compiles this document.
+\end{enumerate}
+\endgroup
+
+\end{document}
